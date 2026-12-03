@@ -11,9 +11,11 @@ from vllm.v1.core.single_type_kv_cache_manager import (
     register_all_kvcache_specs,
 )
 from vllm.v1.kv_cache_interface import (
+    KVCacheConfig,
     KVCacheGroupRole,
     KVCacheGroupSpec,
     MambaSpec,
+    SlidingWindowSpec,
     SparseCacheRole,
     UniformTypeKVCacheSpecs,
 )
@@ -23,7 +25,7 @@ from vllm_ascend.core.kv_cache_interface import (
     AscendMLAAttentionSpec,
     requires_padded_page_layout,
 )
-from vllm_ascend.hisparse.binding import _bind_pooled_indexer_views
+from vllm_ascend.hisparse.binding import _bind_pooled_indexer_views, prepare_hisparse_cache_views
 from vllm_ascend.models.glm5next.cache_config import (
     get_glm5_next_kv_cache_config,
     get_glm5_next_kv_cache_groups,
@@ -305,6 +307,49 @@ def test_hisparse_fp8_indexer_views_preserve_slab_offset_and_gap(model_version):
     assert torch.all(raw[12352:12480].view(torch.float32) == 2)
     assert not torch.count_nonzero(raw[:8256])
     assert not torch.count_nonzero(raw[12480:])
+
+
+def test_hisparse_binds_separate_bf16_draft_planes_in_the_shared_slab():
+    draft = SlidingWindowSpec(
+        block_size=4, num_kv_heads=2, head_size=8, dtype=torch.bfloat16, sliding_window=16, is_draft=True
+    )
+    pooled = replace(
+        _make_specs()[INDEXER],
+        cache_role=SparseCacheRole.INDEXER,
+        block_size=128,
+        tokens_per_state=4,
+        head_size=128,
+        dtype=torch.float8_e4m3fn,
+        scale_dim=1,
+        scale_dtype=torch.float32,
+        state_content_bytes=132,
+    )
+    stride = 8192
+    slab = torch.zeros(2 * stride, dtype=torch.uint8)
+    caches = {
+        "draft": slab.view(torch.bfloat16).as_strided((2, 2, 4, 16), (stride // 2, 64, 16, 1), storage_offset=8),
+        INDEXER: slab.view(torch.float8_e4m3fn).as_strided((2, 1, 32, 132), (stride, 4224, 132, 1), storage_offset=512),
+    }
+    groups = [
+        KVCacheGroupSpec(layer_names=["draft"], kv_cache_spec=draft),
+        KVCacheGroupSpec(layer_names=[INDEXER], kv_cache_spec=pooled, role=KVCacheGroupRole.HISPARSE_INDEXER),
+    ]
+    config = KVCacheConfig(num_blocks=2, kv_cache_tensors=[], kv_cache_groups=groups)
+
+    prepare_hisparse_cache_views(config, caches, {})
+
+    assert isinstance(caches["draft"], tuple)
+    key, value = caches["draft"]
+    assert key.shape == value.shape == (2, 4, 2, 8)
+    assert key.dtype == value.dtype == torch.bfloat16
+    assert key.stride() == value.stride() == (stride // 2, 16, 8, 1)
+    assert key.data_ptr() - slab.data_ptr() == 16
+    assert value.data_ptr() - key.data_ptr() == draft.page_size_bytes // 2
+    key[1].fill_(3)
+    value[0].fill_(2)
+    assert torch.all(key[1] == 3) and torch.all(value[0] == 2)
+    assert not torch.count_nonzero(key[0]) and not torch.count_nonzero(value[1])
+    assert not torch.count_nonzero(slab[16 + draft.page_size_bytes : stride])
 
 
 def test_cann_tail_views_keep_interleaved_rows_and_shared_page_stride(monkeypatch):

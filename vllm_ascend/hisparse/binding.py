@@ -14,6 +14,7 @@ from vllm.v1.kv_cache_interface import (
     HiSparseResidentSpec,
     KVCacheConfig,
     KVCacheSpec,
+    SlidingWindowSpec,
     UniformTypeKVCacheSpecs,
 )
 
@@ -77,7 +78,8 @@ def prepare_hisparse_cache_views(
     """
     prepared_caches = kv_caches.copy()
     reserved = _align_hisparse_slab_views(kv_cache_config, prepared_caches)
-    _bind_pooled_indexer_views(kv_cache_config, prepared_caches)
+    if _bind_pooled_indexer_views(kv_cache_config, prepared_caches):
+        _bind_pooled_dspark_views(kv_cache_config, prepared_caches)
     _bind_indexer_views(prepared_caches, get_hisparse_indexer_specs(kv_cache_config), forward_context)
     kv_caches.update(prepared_caches)
     for tensor in reserved:
@@ -302,8 +304,9 @@ def view_hisparse_kpool_cache(cache: torch.Tensor, spec: AscendMLAAttentionSpec)
     return keys, scales
 
 
-def _bind_pooled_indexer_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> None:
-    """Bind device-only pooled keys and request-private tails by cache spec."""
+def _bind_pooled_indexer_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> bool:
+    """Bind pooled keys and tails, and report whether this layout has a pooled indexer."""
+    has_pooled_indexer = False
     for group in kv_cache_config.kv_cache_groups:
         for name in group.layer_names:
             spec = group.kv_cache_spec
@@ -314,3 +317,30 @@ def _bind_pooled_indexer_views(kv_cache_config: KVCacheConfig, kv_caches: dict[s
                 kv_caches[name] = (kv_caches[name].squeeze(1),)
             elif is_pooled_hisparse_indexer(spec):
                 kv_caches[name] = view_hisparse_kpool_cache(kv_caches[name], spec)
+                has_pooled_indexer = True
+    return has_pooled_indexer
+
+
+def _bind_pooled_dspark_views(kv_cache_config: KVCacheConfig, kv_caches: dict[str, Any]) -> None:
+    """Expose BF16 draft K/V planes within each Core block-outer page."""
+    from vllm_ascend.worker.v2.attn_utils import create_cache_component_views
+
+    for group in kv_cache_config.kv_cache_groups:
+        for name in group.layer_names:
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                spec = spec.kv_cache_specs[name]
+            if not isinstance(spec, SlidingWindowSpec) or not spec.is_draft or spec.dtype != torch.bfloat16:
+                continue
+            cache = kv_caches[name]
+            if not isinstance(cache, torch.Tensor):
+                continue
+            # Core exposes [blocks, heads, tokens, K + V]; FIA uses two BSND views.
+            blocks, heads, tokens, width = cache.shape
+            block_stride = cache.stride(0)
+            span = (blocks - 1) * block_stride + heads * tokens * width
+            raw = cache.as_strided((span,), (1,)).view(torch.int8)
+            shapes = ((blocks, tokens, heads, spec.head_size), (blocks, tokens, heads, spec.head_size_v))
+            kv_caches[name] = tuple(
+                create_cache_component_views(raw, shapes, (spec.dtype, spec.dtype), block_stride * cache.element_size())
+            )
